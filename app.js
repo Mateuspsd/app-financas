@@ -88,7 +88,8 @@ let route="inicio", VK=MK, lancFilter="todos", chat=[], notifOpen=false, contasV
 /* ================= persistência local + nuvem ================= */
 let sb=null, sess=null, cfg=null, pushT=null, pushing=false, again=false, dirty=lsGet("-dirty")==="1", syncMsg="";
 function localSave(){try{localStorage.setItem(LS,JSON.stringify(S))}catch(e){}}
-function persist(){if(typeof carimbar==="function") carimbar(); S.atualizado=new Date().toISOString(); localSave(); if(sb&&sess&&!S.exemplo){dirty=true;lsSet("-dirty","1");clearTimeout(pushT);pushT=setTimeout(pushCloud,800)} setSync()}
+function persist(){ if(Math.random()<.15) snapshotLocal("auto");
+if(typeof carimbar==="function") carimbar(); S.atualizado=new Date().toISOString(); localSave(); if(sb&&sess&&!S.exemplo){dirty=true;lsSet("-dirty","1");clearTimeout(pushT);pushT=setTimeout(pushCloud,800)} setSync()}
 async function pushCloud(){
   if(!sb||!sess||S.exemplo) return;
   if(pushing){again=true;return}
@@ -97,12 +98,24 @@ async function pushCloud(){
   catch(e){syncMsg=navigator.onLine?"Erro ao salvar na nuvem":"Sem internet, salvo no aparelho"}
   pushing=false; setSync(); if(again){again=false;pushCloud()}
 }
+/* ===== cópias de segurança ===== */
+const nLanc=x=>(x&&x.lanc?x.lanc.length:0)+(x&&x.contas?x.contas.length:0)+(x&&x.abas?x.abas.reduce((a,b)=>a+(b.itens||[]).length,0):0);
+function snapshotLocal(motivo){
+  try{ if(!S||S.exemplo||!nLanc(S)) return;
+    let L=[]; try{L=JSON.parse(localStorage.getItem(LS+"-snaps")||"[]")}catch(e){}
+    if(L[0]&&L[0].n===nLanc(S)&&Date.now()-L[0].t<36e5&&motivo==="auto") return;
+    L.unshift({t:Date.now(),n:nLanc(S),motivo,dados:S}); L=L.slice(0,8);
+    while(L.length){ try{localStorage.setItem(LS+"-snaps",JSON.stringify(L)); break}catch(e){L.pop()} }
+  }catch(e){}
+}
+function snapsLocais(){let L=[]; try{L=JSON.parse(localStorage.getItem(LS+"-snaps")||"[]")}catch(e){} try{const a=JSON.parse(localStorage.getItem(LS+"-antes-sync")||"null"); if(a&&nLanc(a)) L.push({t:Date.parse(a.atualizado)||0,n:nLanc(a),motivo:"antes de sincronizar",dados:a})}catch(e){} return L}
 async function pullCloud(){
   if(!sb||!sess) return;
   const {data,error}=await sb.from("estado").select("dados,atualizado").eq("user_id",sess.user.id).maybeSingle();
   if(error){syncMsg="Não consegui ler a nuvem";setSync();return}
   if(!data){ if(!S.exemplo) await pushCloud(); setSync(); return }
   const nuvem=data.dados, tN=Date.parse(data.atualizado)||0, tL=Date.parse(S.atualizado||0)||0;
+  if(nLanc(S)&&nLanc(nuvem)<nLanc(S)) snapshotLocal("antes de trazer da nuvem");
   if(S.exemplo||!S.lanc.length&&!S.contas.length||tN>=tL&&!dirty){ S=fixState(nuvem); localSave(); runRecurring(); render(); }
   else if(tL>tN){ await pushCloud(); }
   else { try{localStorage.setItem(LS+"-antes-sync",JSON.stringify(S))}catch(e){} S=fixState(nuvem); localSave(); render(); }
@@ -307,6 +320,7 @@ function topBar(title,sub,meses=true){
   <button class="icon-btn" data-act="olho" aria-label="${oculto?"Mostrar valores":"Esconder valores"}">${icon(oculto?"i-eyeoff":"i-eye")}</button>
   <button class="icon-btn" data-act="notif" aria-label="Avisos">${icon("i-bell")}${n?`<span class="badge">${n}</span>`:""}</button></div></div>`;
 }
+function backupBanner(){const b=lsGet("-backup"); if(S.exemplo||nLanc(S)<10) return ""; if(b&&(today-parseISO(b))/864e5<7) return ""; return `<div class="banner example">${icon("i-info")}<div class="grow"><b>Guarde uma cópia fora do app.</b> Leva 5 segundos: Drive, iCloud ou e-mail.</div><button class="btn btn-sm btn-gold" data-act="backupshare">Guardar</button></div>`}
 function exampleBanner(){return S.exemplo?`<div class="banner example">${icon("i-info")}<div class="grow"><b>Estes são dados de exemplo</b> para você ver o app funcionando. Quando quiser, comece com os seus.</div><button class="btn btn-sm btn-gold" data-act="limpar">Começar do zero</button></div>`:""}
 function alertBanner(){
   if(!isCur()) return ""; const T=totals();
@@ -737,7 +751,7 @@ function paginas(){
   return PAGINAS_BASE.filter(p=>!p[3]||modOn(p[3])).map(p=>({k:p[0],l:p[1],i:p[2]}))
     .concat(S.abas.map(a=>({k:"aba-"+a.id,l:a.nome,i:a.icone||"i-list",aba:a})));
 }
-const paginaOk=k=>paginas().some(p=>p.k===k)||k==="personalizar";
+const paginaOk=k=>paginas().some(p=>p.k===k)||k==="personalizar"||k==="recuperar";
 function barraSlots(){
   const ok=paginas().map(p=>p.k), want=(S.ui.barra||["inicio","contas","empresa"]).slice(0,3), out=[];
   want.forEach(k=>{ if(ok.includes(k)&&!out.includes(k)) out.push(k) });
@@ -849,6 +863,36 @@ function vPersonalizar(){
   <section class="card"><h2 style="font-size:17px">Voltar ao padrão</h2><p class="hint" style="margin:0">Restaura módulos, barra e tela inicial como vieram. Suas abas, categorias, atalhos e lançamentos continuam.</p><div><button class="btn btn-ghost" data-act="perspadrao">Restaurar padrão</button></div></section>`;
 }
 
+/* ===== recuperar dados ===== */
+let histNuvem=null;
+async function carregarHist(){
+  if(!sb||!sess){histNuvem=[];return}
+  const {data,error}=await sb.from("estado_historico").select("id,salvo,n_lanc").eq("user_id",sess.user.id).order("salvo",{ascending:false}).limit(40);
+  histNuvem=error?{erro:/relation|does not exist|schema/i.test(error.message)?"tabela":"rede"}:data||[];
+}
+const quando=t=>{const d=new Date(t); return d.toLocaleDateString("pt-BR")+" às "+d.toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"})};
+function vRecuperar(){
+  if(histNuvem===null){carregarHist().then(()=>{if(route==="recuperar") render()})}
+  const L=snapsLocais();
+  return topBar("Cópias de segurança","Volte seus dados para como estavam antes",false)+
+  `<section class="card"><div><div class="eyebrow">Nuvem</div><h2>Versões salvas na sua conta</h2></div>
+  <p class="hint" style="margin:0">Cada vez que seus dados mudam, a versão anterior fica guardada. Toque numa para ver e restaurar.</p>
+  ${!sess?`<div class="empty">Entre na sua conta para ver as versões da nuvem.</div>`:histNuvem===null?`<div class="empty">Carregando…</div>`:histNuvem.erro==="tabela"?`<div class="empty">Falta rodar o arquivo <b>supabase-backup.sql</b> no Supabase para ativar o histórico.</div>`:histNuvem.erro?`<div class="empty">Não consegui carregar. Confira a internet.</div>`:histNuvem.length?`<div class="plist">${histNuvem.map(h=>`<div class="prow"><span class="p-tx"><b>${quando(h.salvo)}</b><small>${h.n_lanc} registros</small></span><button class="btn btn-sm btn-ghost" data-restnuvem="${h.id}">Restaurar</button></div>`).join("")}</div>`:`<div class="empty">Ainda não há versões antigas. Elas começam a aparecer conforme você usa o app.</div>`}</section>
+  <section class="card"><div><div class="eyebrow">Este aparelho</div><h2>Cópias guardadas no celular</h2></div>
+  ${L.length?`<div class="plist">${L.map((x,i)=>`<div class="prow"><span class="p-tx"><b>${x.t?quando(x.t):"Cópia antiga"}</b><small>${x.n} registros · ${esc(x.motivo||"")}</small></span><button class="btn btn-sm btn-ghost" data-restlocal="${i}">Restaurar</button></div>`).join("")}</div>`:`<div class="empty">Nenhuma cópia neste aparelho.</div>`}</section>
+  <section class="card"><div><div class="eyebrow">Fora do app</div><h2>Guardar no Drive, iCloud ou e-mail</h2></div>
+  <p class="hint" style="margin:0">Gera um arquivo com tudo e abre o menu de compartilhar do celular: escolha Google Drive, Salvar em Arquivos (iCloud), Gmail ou mande para você no WhatsApp. Para voltar, use "Restaurar de um arquivo".${(()=>{const b=lsGet("-backup");return b?" Último envio: "+fmtDate(b)+".":""})()}</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-gold" data-act="backupshare">${icon("i-upload")}Enviar cópia agora</button><label class="btn btn-ghost" for="fRest" style="cursor:pointer">Restaurar de um arquivo</label><input id="fRest" type="file" accept="application/json,.json" hidden></div></section>`;
+}
+async function restaurarDados(dados,origem){
+  snapshotLocal("antes de restaurar"); S=fixState(JSON.parse(JSON.stringify(dados))); S.exemplo=false; persist(); if(sb&&sess) await pushCloud(); render(); toast(`Dados restaurados (${origem}).`);
+}
+async function backupShare(){
+  const nome=`prumo-backup-${iso(today)}.json`, json=JSON.stringify(S);
+  try{ const f=new File([json],nome,{type:"application/json"}); if(navigator.canShare&&navigator.canShare({files:[f]})){ await navigator.share({files:[f],title:"Backup Prumo",text:"Cópia dos meus dados do Prumo"}); lsSet("-backup",iso(today)); toast("Cópia enviada."); render(); return } }catch(e){ if(e&&e.name==="AbortError") return }
+  backup();
+}
+
 /* ================= telas ================= */
 function vInicio(){
   const bills=visibleBills().filter(c=>!billPaid(c)).sort((a,b)=>billDue(a)-billDue(b)).slice(0,5);
@@ -871,7 +915,7 @@ function vInicio(){
   const flush=()=>{ if(halves.length===2) html+=`<div class="grid2">${halves.join("")}</div>`; else if(halves.length) html+=halves[0].replace('class="card half"','class="card"'); halves=[] };
   homeOrdem().filter(h=>h.on).forEach(h=>{ const out=(B[h.id]||(()=>""))(); if(!out) return; if(out.includes('class="card half"')){halves.push(out); if(halves.length===2) flush()} else {flush(); html+=out} });
   flush();
-  return topBar(saud+(meuNome()?", "+esc(meuNome()):""),isCur()?`${today.getDate()} de ${MESES[today.getMonth()]} · veja como está o seu mês`:`Vendo ${keyLabel(VK)} de ${VK.slice(0,4)}`)+exampleBanner()+alertBanner()+html;
+  return topBar(saud+(meuNome()?", "+esc(meuNome()):""),isCur()?`${today.getDate()} de ${MESES[today.getMonth()]} · veja como está o seu mês`:`Vendo ${keyLabel(VK)} de ${VK.slice(0,4)}`)+exampleBanner()+backupBanner()+alertBanner()+html;
 }
 function vContas(){
   const all=visibleBills().sort((a,b)=>billDue(a)-billDue(b));
@@ -979,6 +1023,7 @@ function vAjustes(){
   ${!sb?`<p class="hint" style="margin:0">A nuvem ainda não foi configurada neste site. Seus dados ficam só neste aparelho. Faça backup de vez em quando.</p>`
     :sess?`<p style="margin:0">Conectado como <b>${esc(sess.user.email)}</b>. Seus dados ficam salvos na nuvem e aparecem em qualquer aparelho em que você entrar.</p><div><button class="btn btn-ghost" data-act="sair">Sair da conta</button></div>`
     :`<p class="hint" style="margin:0">Entre para salvar na nuvem, usar em mais de um aparelho e receber lembretes com o app fechado.</p><div><button class="btn btn-primary" data-act="login">Entrar ou criar conta</button></div>`}</section>
+  <button class="card pers-cta" data-go="recuperar"><span class="tx-ic save">${icon("i-repeat","rep-ic")}</span><span class="tx-mid"><span class="tx-desc">Cópias de segurança</span><span class="tx-meta">Recuperar versões antigas e guardar no Drive, iCloud ou e-mail</span></span>${icon("i-right","rep-ic")}</button>
   <button class="card pers-cta" data-go="personalizar"><span class="tx-ic save">${icon("i-sliders","rep-ic")}</span><span class="tx-mid"><span class="tx-desc">Personalizar o app</span><span class="tx-meta">Ligar e desligar partes, barra de baixo, tela inicial, abas próprias, categorias e atalhos</span></span>${icon("i-right","rep-ic")}</button>
   <section class="card"><div class="card-head"><h2>Seu nome</h2><button class="btn btn-sm btn-ghost" data-act="editnome">${meuNome()?"Trocar":"Definir"}</button></div><p class="hint" style="margin:0">${meuNome()?`Você aparece como <b>${esc(meuNome())}</b> na saudação e na área da casa.`:"Defina como você quer ser chamado."}</p></section>
   <section class="card"><h2 style="font-size:17px">Aparência</h2><p class="hint" style="margin:0">No automático, o app acompanha o tema do seu celular.</p>
@@ -1009,7 +1054,7 @@ function render(){
   rebuildCats();
   if((!paginaOk(route)&&!route.startsWith("aba-"))||(route.startsWith("aba-")&&!aba(route.slice(4)))){route="inicio"; try{history.replaceState(null,"","#inicio")}catch(e){}}
   renderNav();
-  const v={inicio:vInicio,contas:vContas,lancamentos:vLanc,metas:vMetas,relatorio:vRel,ajustes:vAjustes,empresa:vEmpresa,carteiras:vCarteiras,dividas:vDividas,casa:vCasa,personalizar:vPersonalizar}[route]||(route.startsWith("aba-")?()=>vAba(route.slice(4)):vInicio);
+  const v={inicio:vInicio,contas:vContas,lancamentos:vLanc,metas:vMetas,relatorio:vRel,ajustes:vAjustes,empresa:vEmpresa,carteiras:vCarteiras,dividas:vDividas,casa:vCasa,personalizar:vPersonalizar,recuperar:vRecuperar}[route]||(route.startsWith("aba-")?()=>vAba(route.slice(4)):vInicio);
   $("#view").innerHTML=v(); setSync(); if(notifOpen) renderNotif();
 }
 
@@ -1103,6 +1148,7 @@ function sheetMais(){
   const slots=barraSlots(), it=paginas().filter(p=>!slots.includes(p.k)&&p.k!=="ajustes");
   sheet(`<h3>Mais</h3><div class="mais">${it.map(p=>`<button class="mais-i" data-go="${p.k}">${icon(p.i)}<span><b>${esc(p.l)}</b><small>${p.aba?"Sua aba · "+brl0(abaTotMes(p.aba,MK))+" no mês":desc[p.k]||""}</small></span></button>`).join("")}
   <button class="mais-i" data-go="personalizar">${icon("i-sliders")}<span><b>Personalizar</b><small>Módulos, barra, tela inicial, abas e categorias</small></span></button>
+  <button class="mais-i" data-go="recuperar">${icon("i-repeat")}<span><b>Cópias de segurança</b><small>Recuperar e guardar seus dados</small></span></button>
   <button class="mais-i" data-go="ajustes">${icon("i-gear")}<span><b>Ajustes</b><small>${desc.ajustes}</small></span></button></div>`);
 }
 function sheetEditTx(id){
@@ -1166,7 +1212,7 @@ async function keyPress(k){
     if(pinMode==="unlock"){ $("#lockSub").innerHTML=`Para redefinir, ${sess?"você vai sair da conta e entrar de novo com sua senha.":"o PIN será removido e os dados deste aparelho apagados."} <button class="link" data-key="reset">Confirmar</button>`; return }
     $("#lock").innerHTML=""; pinMode=null; return;
   }
-  else if(k==="reset"){ lsSet("-pin",null); locked=false; $("#lock").innerHTML=""; if(sess){await sb.auth.signOut(); sess=null; S=emptyState(); localSave(); sheetLogin({t:"Entre com seu e-mail e senha para continuar."})} else {S=emptyState(); localSave(); toast("PIN removido e dados deste aparelho apagados.")} render(); return }
+  else if(k==="reset"){ lsSet("-pin",null); locked=false; $("#lock").innerHTML=""; if(sess){snapshotLocal("PIN esquecido"); await sb.auth.signOut(); sess=null; sheetLogin({t:"Entre com seu e-mail e senha para continuar."})} else {S=emptyState(); localSave(); toast("PIN removido e dados deste aparelho apagados.")} render(); return }
   else if(lockBuf.length<4) lockBuf+=k;
   if(lockBuf.length<4){ document.querySelectorAll(".pin-dots i").forEach((el,i)=>el.classList.toggle("on",i<lockBuf.length)); return }
   const typed=lockBuf; lockBuf="";
@@ -1397,7 +1443,7 @@ function maybeResumo(){
 /* ================= eventos ================= */
 document.addEventListener("click",async e=>{
   const key=e.target.closest("[data-key]"); if(key){keyPress(key.dataset.key);return}
-  const el=e.target.closest("[data-go],[data-act],[data-pay],[data-deltx],[data-filter],[data-chip],[data-quick],[data-undo],[data-opt],[data-editbill],[data-delbill],[data-deposit],[data-withdraw],[data-delgoal],[data-close],[data-mes],[data-cview],[data-calday],[data-delrec],[data-mode],[data-edittx],[data-editemp],[data-empv],[data-tema],[data-payfat],[data-vercartao],[data-editcart],[data-editcartao],[data-tag],[data-desafio],[data-s52],[data-pagadiv],[data-editdiv],[data-casadel],[data-homeup],[data-homedown],[data-catnec],[data-catdel],[data-atdel],[data-atalho],[data-editaba],[data-editabaitem],[data-abav]");
+  const el=e.target.closest("[data-go],[data-act],[data-pay],[data-deltx],[data-filter],[data-chip],[data-quick],[data-undo],[data-opt],[data-editbill],[data-delbill],[data-deposit],[data-withdraw],[data-delgoal],[data-close],[data-mes],[data-cview],[data-calday],[data-delrec],[data-mode],[data-edittx],[data-editemp],[data-empv],[data-tema],[data-payfat],[data-vercartao],[data-editcart],[data-editcartao],[data-tag],[data-desafio],[data-s52],[data-pagadiv],[data-editdiv],[data-casadel],[data-homeup],[data-homedown],[data-catnec],[data-catdel],[data-atdel],[data-atalho],[data-editaba],[data-editabaitem],[data-abav],[data-restnuvem],[data-restlocal]");
   if(!el){ if(notifOpen&&!e.target.closest(".notif-panel")){notifOpen=false;document.querySelector(".notif-panel")?.remove()} return }
   if(el.dataset.close&&e.target!==el) return;
   const d=el.dataset;
@@ -1418,6 +1464,8 @@ document.addEventListener("click",async e=>{
   if(d.editaba) return sheetAba(aba(d.editaba));
   if(d.editabaitem){const [a,i]=d.editabaitem.split("|"); return sheetAbaItem(a,i)}
   if(d.abav){const i=$("#aVal"); if(i){i.value=d.abav; i.focus()} return}
+  if(d.restlocal!=null){const x=snapsLocais()[+d.restlocal]; if(x) sheet(`<h3>Restaurar esta cópia?</h3><p style="margin:0;color:var(--ink-2)">${x.n} registros de ${x.t?quando(x.t):"uma cópia antiga"}. O que está no app agora fica guardado como cópia, então dá para voltar.</p><div class="sheet-actions"><button class="btn btn-ghost" data-close="1">Cancelar</button><button class="btn btn-primary" data-act="restlocalok" data-id="${d.restlocal}">Restaurar</button></div>`); return}
+  if(d.restnuvem){sheet(`<h3>Restaurar esta versão?</h3><p style="margin:0;color:var(--ink-2)">O que está no app agora fica guardado como cópia, então dá para voltar.</p><div class="sheet-actions"><button class="btn btn-ghost" data-close="1">Cancelar</button><button class="btn btn-primary" data-act="restnuvemok" data-id="${d.restnuvem}">Restaurar</button></div>`); return}
   if(d.payfat){const [id,key]=d.payfat.split("|"); return sheetFatura(id,key)}
   if(d.vercartao){return sheetFatura(d.vercartao,fatAberta(cartao(d.vercartao)))}
   if(d.editcart) return sheetCarteira(carteira(d.editcart));
@@ -1446,6 +1494,9 @@ document.addEventListener("click",async e=>{
   switch(d.act){
     case "novo": return sheetLanc();
     case "mais": return sheetMais();
+    case "backupshare": return backupShare();
+    case "restlocalok": {const x=snapsLocais()[+d.id]; closeSheet(); if(x) await restaurarDados(x.dados,"cópia do aparelho"); return}
+    case "restnuvemok": {closeSheet(); const {data,error}=await sb.from("estado_historico").select("dados").eq("id",+d.id).single(); if(error||!data){toast("Não consegui buscar essa versão.",true);return} await restaurarDados(data.dados,"versão da nuvem"); histNuvem=null; return}
     case "novaaba": return sheetAba();
     case "perspadrao": S.ui.mods={}; S.ui.barra=null; S.ui.home=null; persist(); render(); toast("Padrão restaurado."); return;
     case "salvaraba": {
@@ -1546,11 +1597,11 @@ document.addEventListener("click",async e=>{
     case "pushteste": return pushTeste();
     case "login": return sheetLogin();
     case "semconta": lsSet("-semconta","1"); closeSheet(); maybeResumo(); return;
-    case "sair": await sb.auth.signOut(); sess=null; lsSet("-push",null); render(); toast("Você saiu. Os dados continuam neste aparelho."); return;
+    case "sair": snapshotLocal("ao sair da conta"); await sb.auth.signOut(); sess=null; lsSet("-push",null); render(); toast("Você saiu. Os dados continuam neste aparelho."); return;
     case "pincriar": case "pintrocar": pinMode="novo"; lockBuf=""; lockScreen("Crie um PIN","Escolha 4 números"); return;
     case "pinremover": lsSet("-pin",null); render(); toast("PIN removido."); return;
     case "limparconfirm": return sheetConfirm();
-    case "limpar": S=emptyState(); chat=[]; persist(); if(sb&&sess) pushCloud(); closeSheet(); render(); toast("Pronto. Comece definindo sua renda em Ajustes."); return;
+    case "limpar": snapshotLocal("antes de apagar tudo"); S=emptyState(); chat=[]; persist(); if(sb&&sess) pushCloud(); closeSheet(); render(); toast("Pronto. Comece definindo sua renda em Ajustes."); return;
     case "delparc1": snap(); removeTx(d.id); persist(); closeSheet(); render(); toast("Parcela excluída.",false,"snap"); return;
     case "delparcall": {snap(); const g=S.lanc.find(x=>x.id===d.id)?.parc?.g; const n=S.lanc.filter(x=>x.parc&&x.parc.g===g).length; S.lanc=S.lanc.filter(x=>!(x.parc&&x.parc.g===g)); persist(); closeSheet(); render(); toast(`${n} parcelas excluídas.`,false,"snap"); return}
     case "importok": {
